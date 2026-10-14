@@ -4,7 +4,7 @@
 
 ### 额度 · 月度费用 · Agent 用量 · 模型评分。
 
-让 **Codex、DeepSeek API 和 Codex Radar** 待在桌面一角，随时查看。
+让 **Codex、裕瑞、DeepSeek API 和 Codex Radar** 待在桌面一角，随时查看。
 
 [![Tests](https://github.com/viceleeland/usage-panel/actions/workflows/tests.yml/badge.svg)](https://github.com/viceleeland/usage-panel/actions/workflows/tests.yml)
 ![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-173d2b?style=flat-square)
@@ -262,3 +262,12 @@ Codex CLI 账户日统计与 ChatGPT 新版个人资料页目前使用不同接�
 [报告问题](https://github.com/viceleeland/usage-panel/issues) · [查看更新](CHANGELOG.md) · [回到顶部](#readme)
 
 </div>
+
+
+## 裕瑞 Token 用量
+
+新增今日及近 7 天账户 Token 汇总：输入、输出、总量和请求数，按北京时间查询账户全部 API Key，每 5 分钟刷新。仅统计 Token，不计算或显示裕瑞费用，也不与本机其他来源相加。
+
+查询使用裕瑞后台 `/api/query/queryusagesummary` 的现有用量查询授权。将 `user_id` 与 `usage_key` 配置到程序旁的 `data/yurui.credentials.json`（JSON 对象）；它是私有认证信息，只应保留在受限的本机目录，不能提交或分享。不要使用模型调用 Key 替代用量查询授权。授权失效时从后台重新取得现有查询授权并更新本地配置；面板会提示失效，不自动新建密钥。
+
+无数据的有效响应显示 0，接口失败显示不可用；缓存保留原统计日期和更新时间并标为旧数据。后台统计可能延迟。该接口按实际后台响应验证，若上游更改字段，面板会报不可用而不会编造用量。

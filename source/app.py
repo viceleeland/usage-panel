@@ -17,6 +17,7 @@ from PIL import Image, ImageDraw, ImageGrab, ImageTk
 from providers import RADAR_MODELS, collect, read_json
 from token_usage import DailyTokens
 from alerts import check_alerts
+from yurui_usage import retain_periods
 from usage_view import (analytics_partial_today, codex_daily_rows, latest_official_usage,
                         official_range_rows, official_usage_for_date, retain_daily_usage)
 from usage_analytics import UsageAnalytics
@@ -259,6 +260,22 @@ class UsagePanel:
             self.cost_note.pack(anchor='w')
             self.update_cost_labels()
             self.line()
+        yurui = self.result.get('yurui', {})
+        self.label(self.body, '裕瑞 · TOKEN 用量', 11, bold=True).pack(anchor='w')
+        for key, title in [('today', '今日'), ('week', '近 7 天')]:
+            period = yurui.get('periods', {}).get(key, {})
+            if 'total' in period:
+                stale = '旧数据 · ' if not period.get('ok') else ''
+                self.label(self.body, f"{title}  {period['total']:,} tokens", 12,
+                           GREEN if period.get('ok') else MUTED, bold=True).pack(anchor='w', pady=(4,0))
+                self.label(self.body, f"输入 {period['input']:,} · 输出 {period['output']:,} · {period['requests']:,} 次请求", 8, MUTED).pack(anchor='w')
+                self.label(self.body, f"{stale}{period.get('start','')} 至 {period.get('end','')} · 更新 {dt.datetime.fromtimestamp(period['updated']):%m/%d %H:%M}", 8, MUTED).pack(anchor='w')
+                if not period.get('ok'):
+                    self.label(self.body, period.get('note','查询失败'), 8, MUTED).pack(anchor='w')
+            else:
+                self.label(self.body, title+' — '+period.get('note', yurui.get('note', '正在读取…')), 9, MUTED).pack(anchor='w')
+        self.label(self.body, yurui.get('note','读取裕瑞账户用量…'), 8, MUTED, wraplength=480).pack(anchor='w', pady=(3,0))
+        self.line()
         deep=self.result.get('deepseek',{})
         head=tk.Frame(self.body,bg=BG)
         head.pack(fill='x')
@@ -396,6 +413,9 @@ class UsagePanel:
                 if kind=='result':
                     for key,new in value.items():
                         old=self.result.get(key,{})
+                        if key == 'yurui':
+                            new = retain_periods(old, new)
+                            value[key] = new
                         if key == 'codex':
                             new['daily_usage'] = retain_daily_usage(old.get('daily_usage'),
                                 new.get('daily_usage'))
@@ -814,6 +834,8 @@ class UsagePanel:
               '视觉未达标不计零；其他模型须有两项成绩。\n\n'
               '关闭窗口会留在系统托盘；右键托盘图标可以退出。')
         self.label(dialog,text,10,justify='left').pack(anchor='w')
+        self.label(dialog,'裕瑞：今日 / 近 7 天 Token，账户全部 API Key，不统计费用。\n查询授权保存在本机 data/yurui.credentials.json；失效时更新授权。',9,MUTED,justify='left').pack(anchor='w',pady=(8,0))
+        self.button(dialog,'打开裕瑞后台',lambda:webbrowser.open('https://www.yuruitech.com.cn/consumption')).pack(anchor='w')
         self.button(dialog,'打开 DeepSeek 控制台',lambda:webbrowser.open('https://platform.deepseek.com/')).pack(anchor='w',pady=(12,0))
         self.button(dialog,'打开 Codex Radar',lambda:webbrowser.open('https://codexradar.com/')).pack(anchor='w')
         self.button(dialog,'关闭',dialog.destroy).pack(anchor='e')

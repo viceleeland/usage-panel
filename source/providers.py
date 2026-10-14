@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from yurui_usage import yurui_usage
 
 HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
@@ -177,11 +178,12 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 def collect():
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         codex = pool.submit(codex_usage)
         deepseek = pool.submit(deepseek_usage)
         radar = pool.submit(radar_scores)
-        return {'codex': codex.result(), 'deepseek': deepseek.result(), 'radar': radar.result()}
+        yurui = pool.submit(yurui_usage)
+        return {'codex': codex.result(), 'deepseek': deepseek.result(), 'radar': radar.result(), 'yurui': yurui.result()}
 
 def deepseek_usage():
     config_dir = pathlib.Path(os.environ.get('CLAUDE_CONFIG_DIR', str(pathlib.Path.home()/'.claude')))

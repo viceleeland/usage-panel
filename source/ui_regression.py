@@ -45,9 +45,9 @@ def local_tokens_remain_live_with_official_totals():
                     {'date': today.isoformat(), 'total': official_total}]}}}
             official_first, first = visible(local())
             official_second, second = visible(local(total=18000000))
-            assert '本机今日 12.000m' in first, (
+            assert f'本机 GPT 今日 {today:%m/%d} 12.000m' in first, (
                 f'Official data hid the live local total: {first!r}')
-            assert '本机今日 18.000m' in second, (
+            assert f'本机 GPT 今日 {today:%m/%d} 18.000m' in second, (
                 f'Local total did not increase with new records: {second!r}')
             assert first != second
             assert '11.322m' not in first + second
@@ -67,10 +67,10 @@ def local_tokens_remain_live_with_official_totals():
         assert '0.000m' not in missing and '11.322m' not in missing
         assert '11.322m' in official, official
         _, partial = visible(local(total=3000000, partial=True, ok=False))
-        assert '本机今日 3.000m' in partial and '不完整' in partial, partial
+        assert f'本机 GPT 今日 {today:%m/%d} 3.000m' in partial and '不完整' in partial, partial
         assert '缓存命中 —' in partial, partial
         _, zero = visible(local(total=0, input=0, cached=0, output=0))
-        assert '本机今日 0.000m' in zero and '缓存命中 —' in zero, zero
+        assert f'本机 GPT 今日 {today:%m/%d} 0.000m' in zero and '缓存命中 —' in zero, zero
         panel.result['codex']['daily_usage'] = {'ok': True, 'updated': 150,
             'buckets': [{'date': today.isoformat(), 'total': 0}]}
         official, local_text = visible(local())

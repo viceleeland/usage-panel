@@ -14,6 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from yurui_usage import yurui_usage
+from radar_formal import RADAR_LEVELS, parse_formal_scores
 
 HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
@@ -178,12 +179,14 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 def collect():
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
         codex = pool.submit(codex_usage)
         deepseek = pool.submit(deepseek_usage)
         radar = pool.submit(radar_scores)
         yurui = pool.submit(yurui_usage)
-        return {'codex': codex.result(), 'deepseek': deepseek.result(), 'radar': radar.result(), 'yurui': yurui.result()}
+        formal = pool.submit(radar_formal_scores)
+        return {'codex': codex.result(), 'deepseek': deepseek.result(), 'radar': radar.result(),
+                'radar_formal': formal.result(), 'yurui': yurui.result()}
 
 def deepseek_usage():
     config_dir = pathlib.Path(os.environ.get('CLAUDE_CONFIG_DIR', str(pathlib.Path.home()/'.claude')))
@@ -210,7 +213,6 @@ def deepseek_usage():
     except Exception:
         return {'ok':False,'note':'DeepSeek 暂时无法连接，请稍后刷新。'}
 
-RADAR_LEVELS=['ultra','max','xhigh','high','medium','low']
 RADAR_MODELS={
     'gpt-6-astra':'GPT-6 Astra', 'gpt-6.1-sol':'GPT-6.1 Sol',
     'gpt-6-sol':'GPT-6 Sol', 'gpt-6-luna':'GPT-6 Luna',
@@ -345,6 +347,34 @@ def radar_scores():
             'note':'Codex Radar 社区评测 · 沿用网站样本门槛、加权与整数显示'}
     except Exception:
         return {'ok':False,'note':'Codex Radar 暂时不可用，请稍后刷新。'}
+
+
+def radar_formal_scores():
+    request = urllib.request.Request('https://codexradar.com/', headers={
+        'User-Agent': 'UsagePanel/1.0', 'Accept': 'text/html'})
+    try:
+        max_bytes = 8 * 1024 * 1024
+        with urllib.request.urlopen(request, timeout=12) as response:
+            body = response.read(max_bytes + 1)
+        if len(body) > max_bytes:
+            raise ValueError('Codex Radar homepage exceeds size limit')
+        return dict(parse_formal_scores(body.decode('utf-8')), ok=True,
+                    note='降智雷达 · 四题满分 150')
+    except (OSError, ValueError):
+        return {'ok': False, 'note': '四题总分暂时无法刷新'}
+
+
+def retain_formal_scores(previous, current):
+    """Keep the newest published round if a site cache serves an older page."""
+    if not previous.get('tables'):
+        return current
+    if not current.get('ok'):
+        return dict(previous, ok=False, note=current['note'])
+    old = dt.datetime.fromisoformat(previous['formal_updated'])
+    new = dt.datetime.fromisoformat(current['formal_updated'])
+    if old > new:
+        return dict(previous, ok=False, note='评分源返回早期轮次')
+    return current
 
 if __name__ == '__main__':
     print(json.dumps(collect(), ensure_ascii=True))

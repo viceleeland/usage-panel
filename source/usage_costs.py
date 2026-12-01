@@ -229,6 +229,11 @@ def build_report(snapshot, anchor_date, now=None):
     sessions = snapshot.get('sessions') or {}
     sessions = sessions if isinstance(sessions, dict) else {}
     malformed = False
+    for issue in snapshot.get('worker_coverage') or []:
+        stamp = issue.get('timestamp')
+        if isinstance(stamp, (int, float)) and stamp <= until and (first is None or first <= stamp < stop):
+            partial = True
+            notes.append('部分临时模型任务未返回 Token 计数，费用合计及预测不完整。')
     for event in snapshot.get('events') or []:
         if not isinstance(event, dict):
             malformed = True

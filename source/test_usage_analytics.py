@@ -48,6 +48,17 @@ def cumulative(values=None, last=None, stamp=STAMP):
         total_token_usage=values, last_token_usage=last or values)))
 
 
+def settings(model='kimi-k3-1-pro-261024', thread='root', effort='max'):
+    return dict(type='event_msg', timestamp=STAMP, payload=dict(
+        type='thread_settings_applied', thread_id=thread, thread_settings=dict(
+            model=model, model_provider_id='openai', reasoning_effort=effort,
+            unneeded_secret='MUST NEVER BE RETAINED')))
+
+
+def started(turn='turn-1'):
+    return dict(type='event_msg', timestamp=STAMP, payload=dict(type='task_started', turn_id=turn))
+
+
 class UsageAnalyticsTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -78,6 +89,99 @@ class UsageAnalyticsTests(unittest.TestCase):
         self.assertEqual((event['total'], event['request_input'], event['role']), (110, 100, 'main'))
         self.assertEqual((event['model'], event['effort']), ('gpt-6-astra', 'ultra'))
         self.assertNotIn('MUST NEVER', repr(self.reader.files))
+
+    def test_openai_provider_does_not_override_switched_kimi_and_deepseek_models(self):
+        from usage_view import local_model_usage
+        from usage_costs import event_cost
+        records = [meta(model_provider='openai')]
+        for index, model in enumerate(('gpt-6-astra', 'kimi-k3-1-pro-261024',
+                                       'deepseek-v4-1-flash-261017', None)):
+            turn = f'turn-{index}'
+            records += [context(turn, model), modern(f'response-{index}', turn=turn)]
+        self.write(records)
+        snapshot = self.read()
+        groups = local_model_usage(snapshot, NOW)
+        self.assertEqual(sum(e['total'] for e in snapshot['events']), 440)
+        for family in ('gpt', 'kimi', 'deepseek', 'unknown'):
+            self.assertEqual(groups[family]['total'], 110)
+        for event in snapshot['events']:
+            if event['model'] != 'gpt-6-astra':
+                self.assertIsNone(event_cost(event))
+
+    def test_response_model_overrides_turn_model_without_changing_later_requests(self):
+        response = modern()
+        response['payload']['model'] = 'deepseek-v4-1-flash-261017'
+        self.write([meta(model_provider='openai'), context(), response, modern('next')])
+        events = self.read()['events']
+        self.assertEqual([e['model'] for e in events], ['deepseek-v4-1-flash-261017', 'gpt-6-astra'])
+
+    def test_settings_only_turns_are_bound_to_their_model_and_deduplicated(self):
+        self.write([meta(), settings(), started(), modern(), cumulative(),
+                    settings('deepseek-v4-1-flash-261017'), started('turn-2'),
+                    modern('two', turn='turn-2'), cumulative(usage(200, 20), last=usage())])
+        events = self.read()['events']
+        self.assertEqual([(e['model'], e['effort'], e['total']) for e in events],
+                         [('kimi-k3-1-pro-261024', 'max', 110), ('deepseek-v4-1-flash-261017', 'max', 110)])
+        self.assertTrue(all(e['model_source'] == 'thread_settings' for e in events))
+        self.assertNotIn('MUST NEVER', repr(self.reader.__dict__))
+
+    def test_late_context_repairs_compaction_usage_on_append_without_recounting(self):
+        self.write([meta(), started(), modern(), cumulative()])
+        before = self.read()
+        self.assertEqual(len(before['events']), 1)
+        self.assertIsNone(before['events'][0]['model'])
+        self.write([context(model='kimi-k3-1-pro-261024')], mode='a')
+        after = self.read()
+        self.assertEqual(len(after['events']), 1)
+        self.assertEqual(after['events'][0]['model'], 'kimi-k3-1-pro-261024')
+        self.assertEqual(after['events'][0]['total'], before['events'][0]['total'])
+        self.assertEqual(after['events'][0]['model_source'], 'turn_context')
+        self.assertEqual(self.read()['events'], after['events'])
+
+    def test_late_context_is_per_turn_and_never_relabels_another_turn(self):
+        self.write([meta(), started('missing'), modern(turn='missing'),
+                    started('known'), modern('two', turn='known'),
+                    context('known', 'deepseek-v4-1-flash-261017')])
+        events = self.read()['events']
+        self.assertIsNone(events[0]['model'])
+        self.assertEqual(events[1]['model'], 'deepseek-v4-1-flash-261017')
+
+    def test_late_explicit_context_overrides_settings_but_not_response_model(self):
+        response = modern('explicit')
+        response['payload']['model'] = 'deepseek-v4-1-flash-261017'
+        self.write([meta(), settings(), started(), response, modern('fallback'), context()])
+        events = self.read()['events']
+        self.assertEqual([e['model'] for e in events], ['deepseek-v4-1-flash-261017', 'gpt-6-astra'])
+        self.assertEqual([e['model_source'] for e in events], ['response', 'turn_context'])
+
+    def test_settings_changes_do_not_reassign_inflight_or_finished_turns(self):
+        self.write([meta(), settings(), started(), modern(), settings('gpt-6.1-sol'),
+                    modern('still-kimi'), started('two'), modern('gpt', turn='two')])
+        events = self.read()['events']
+        self.assertEqual([e['model'] for e in events],
+                         ['kimi-k3-1-pro-261024', 'kimi-k3-1-pro-261024', 'gpt-6.1-sol'])
+
+    def test_unbound_and_foreign_thread_settings_do_not_guess_a_model(self):
+        for records in ([meta(), settings(), modern()],
+                        [meta(), settings(thread='another-thread'), started(), modern()],
+                        [meta(), started(), modern(), settings()]):
+            with self.subTest(records=len(records)):
+                self.write(records)
+                self.assertIsNone(self.read()['events'][0]['model'])
+
+    def test_same_turn_late_context_repairs_legacy_usage(self):
+        self.write([meta(), started(), cumulative(), context(model='kimi-k3-1-pro-261024')])
+        event = self.read()['events'][0]
+        self.assertEqual((event['model'], event['total']), ('kimi-k3-1-pro-261024', 110))
+
+    def test_duplicate_logs_prefer_actual_response_identity_over_settings(self):
+        self.write([meta(), settings(), started(), modern()])
+        response = modern()
+        response['payload']['model'] = 'deepseek-v4-1-flash-261017'
+        self.write([meta(), context(), response], self.home/'archived_sessions/copy.jsonl')
+        events = self.read()['events']
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]['model'], 'deepseek-v4-1-flash-261017')
 
     def test_first_metadata_owns_child_and_inherited_metadata_does_not_replace_it(self):
         self.write([meta(), context(), modern()])
@@ -170,6 +274,13 @@ class UsageAnalyticsTests(unittest.TestCase):
                     modern('two', turn='turn-2')])
         self.assertEqual([(e['model'], e['effort']) for e in self.read()['events']],
                          [('gpt-6-astra', 'ultra'), ('gpt-6-sol', 'high')])
+
+    def test_open_windows_log_with_stale_mtime_still_includes_current_usage(self):
+        self.write([meta(), context(), modern()])
+        old = (SINCE-dt.timedelta(days=30)).timestamp()
+        os.utime(self.path, (old, old))
+        result = self.read()
+        self.assertEqual(sum(e['total'] for e in result['events']), 110)
 
     def test_cumulative_first_baseline_gap_uses_last_not_lifetime(self):
         self.write([meta(), context(), cumulative(usage(1000, 100), last=usage(20, 5, 10, 2))])

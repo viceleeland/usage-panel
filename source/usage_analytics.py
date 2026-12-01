@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import time
 import uuid
+from worker_usage import WorkerUsage
 
 
 _KEYS = ('input_tokens', 'cached_input_tokens', 'output_tokens',
@@ -66,6 +67,7 @@ class UsageAnalytics:
         self.files = {}
         self._index_stat = None
         self._titles = {}
+        self.worker_usage = WorkerUsage(self.codex)
 
     def _read_titles(self):
         """Task names are explicit metadata; never infer them from messages."""
@@ -101,7 +103,7 @@ class UsageAnalytics:
     def _state(path, stat):
         unknown = 'unknown:' + hashlib.sha256(str(path).encode('utf8')).hexdigest()[:16]
         return {'offset': 0, 'inode': stat.st_ino, 'mtime': None, 'boundary': None,
-                'owner': unknown, 'meta': None, 'contexts': {}, 'context': {},
+                'owner': unknown, 'meta': None, 'contexts': {}, 'context': {}, 'settings': {},
                 'previous': None, 'previous_cache_known': False, 'events': {}, 'modern_turns': set(),
                 'issues': set()}
 
@@ -116,6 +118,23 @@ class UsageAnalytics:
             return
         kind = record.get('type')
         stamp = _stamp(record.get('timestamp'))
+        if kind == 'event_msg' and payload.get('type') == 'thread_settings_applied':
+            # Newer clients can omit turn_context entirely for a short turn.
+            # Keep only the model/effort, never credentials or other settings.
+            thread = _text(payload.get('thread_id'))
+            settings = payload.get('thread_settings')
+            if isinstance(settings, dict) and thread == state['owner']:
+                state['settings'] = {'model': _text(settings.get('model')),
+                                     'effort': _text(settings.get('reasoning_effort'))}
+            return
+        if kind == 'event_msg' and payload.get('type') == 'task_started':
+            turn = _text(payload.get('turn_id'))
+            if turn:
+                # Bind the selected settings at turn start. Later settings
+                # changes must never reassign an already recorded request.
+                context = {'turn_id': turn, **state['settings'], 'model_source': 'thread_settings'}
+                state['context'] = state['contexts'].setdefault(turn, context)
+            return
         if kind == 'session_meta':
             # Forked history can embed the parent's metadata AFTER the child's.
             if state['meta'] is not None:
@@ -141,7 +160,8 @@ class UsageAnalytics:
             return
         if kind == 'turn_context':
             context = {'turn_id': _text(payload.get('turn_id')),
-                       'model': _text(payload.get('model')), 'effort': _text(payload.get('effort'))}
+                       'model': _text(payload.get('model')), 'effort': _text(payload.get('effort')),
+                       'model_source': 'turn_context'}
             state['context'] = context
             if context['turn_id']:
                 state['contexts'][context['turn_id']] = context
@@ -174,6 +194,10 @@ class UsageAnalytics:
                 state['context'] = {'turn_id': turn, 'model': None, 'effort': None}
             state['modern_turns'].add((thread, turn))
             context = state['contexts'].get(turn, {})
+            # Newer/third-party clients may record the actual response model.
+            # A session's provider (often "openai") is not a model identity.
+            if _text(payload.get('model')):
+                context = {**context, 'model': payload['model'], 'model_source': 'response'}
             event = self._event(stamp, thread, turn, values, context, values[0], 'response')
             if not _cache_known(payload.get('usage')):
                 event['cached'] = None
@@ -236,6 +260,7 @@ class UsageAnalytics:
     @staticmethod
     def _event(stamp, owner, turn, values, context, request_input, source):
         return {'timestamp': stamp, 'session_id': owner, 'model': context.get('model'),
+                'model_source': context.get('model_source') if context.get('model') else 'unknown',
                 'effort': context.get('effort'), 'request_input': request_input,
                 **dict(zip(_FIELDS, values)), '_turn_id': turn, '_source': source}
 
@@ -257,8 +282,8 @@ class UsageAnalytics:
             for path in paths:
                 try:
                     stat = path.stat()
-                    if stat.st_mtime < first:
-                        continue
+                    # Windows may keep LastWriteTime at handle-open time while
+                    # a live session continues appending, even across midnight.
                     seen.add(path)
                     state = self.files.get(path)
                     if state is None or stat.st_size < state['offset'] or stat.st_ino != state['inode'] or (
@@ -301,11 +326,52 @@ class UsageAnalytics:
                 # Retain pre-window events here for session-wide long-context
                 # pricing state; only the returned event list is period-sliced.
                 if event['timestamp'] <= end:
+                    event = dict(event)
+                    context = state['contexts'].get(event['_turn_id'], {})
+                    if (context.get('model') and event['session_id'] == state['owner']
+                            and (not event.get('model') or
+                                 (event.get('model_source') == 'thread_settings'
+                                  and context.get('model_source') == 'turn_context'))):
+                        # Compaction can emit usage before the same turn's
+                        # context. Resolve on every read, including appends.
+                        event.update(model=context['model'], effort=context.get('effort'),
+                                     model_source=context.get('model_source', 'turn_context'))
                     if event['_source'] == 'response':
                         modern_turns.add((event['session_id'], event['_turn_id']))
                     previous = events.get(identity)
-                    if previous is None or (not previous.get('model') and event.get('model')):
-                        events[identity] = dict(event)
+                    rank = {'unknown': 0, 'thread_settings': 1, 'turn_context': 2, 'response': 3}
+                    if previous is None or rank.get(event.get('model_source'), 0) > rank.get(previous.get('model_source'), 0):
+                        events[identity] = event
+        # Temporary model workers intentionally have no session JSONL. Merge
+        # their API counters by thread/day, never by adding repeated snapshots.
+        coverage = []
+        for worker in self.worker_usage.read(now):
+            owner = worker['thread_id']
+            available = True
+            if worker['missing']:
+                coverage.append({'model': worker['model'], 'timestamp': worker['updated'],
+                                 'reason': '临时模型任务未返回可按日归属的 Token 计数。'})
+            for row in worker['rows']:
+                if row['timestamp'] > end:
+                    continue
+                matching = [e for e in events.values() if e['session_id'] == owner
+                            and not (e['_source'] == 'cumulative' and (owner, e['_turn_id']) in modern_turns)
+                            and dt.datetime.fromtimestamp(e['timestamp'], now.tzinfo).date().isoformat() == row['date']]
+                # An actual session, if retained, is authoritative for request
+                # details. Add only a larger report's uncovered remainder.
+                delta = {key: row[key]-sum(e[key] for e in matching) for key in ('input', 'output', 'total')}
+                if delta['total'] <= 0 or min(delta.values()) < 0:
+                    continue
+                known_cache = row['cached'] is not None and all(e.get('cached') is not None for e in matching)
+                cached = row['cached']-sum(e['cached'] for e in matching) if known_cache else None
+                if cached is not None and not 0 <= cached <= delta['input']:
+                    cached = None
+                events[('worker', owner, row['date'])] = {
+                    'timestamp': row['timestamp'], 'session_id': owner, 'model': worker['model'],
+                    'model_source': 'worker_report', 'effort': 'max', 'request_input': None,
+                    **delta, 'cached': cached, 'reasoning': 0, '_turn_id': None, '_source': 'worker'}
+            sessions.setdefault(owner, {'id': owner, 'parent_id': None, 'root_hint': None,
+                                       'agent_path': None, 'role': 'unknown'})
         kept, history = [], []
         for event in events.values():
             owner = event['session_id']
@@ -391,4 +457,5 @@ class UsageAnalytics:
                       sorted(issues, key=lambda item: (item[0] is not None, item[0] or 0, item[1]))]
         kept.sort(key=lambda item: (item['timestamp'], item['session_id']))
         return {'available': available, 'partial': bool(issues), 'updated': time.time(),
-                'events': kept, 'sessions': sessions, 'notes': sorted(notes), 'issues': issue_rows}
+                'events': kept, 'sessions': sessions, 'notes': sorted(notes), 'issues': issue_rows,
+                'worker_coverage': coverage}

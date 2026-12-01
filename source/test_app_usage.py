@@ -20,7 +20,7 @@ from token_usage import DailyTokens
 from usage_analytics import UsageAnalytics
 from usage_costs import build_report, enrich_pricing_events, monthly_cycle
 from usage_view import (analytics_partial_today, codex_daily_rows, latest_official_usage,
-                        official_usage_for_date, retain_daily_usage)
+                        official_usage_for_date, retain_daily_usage, local_model_usage)
 
 
 NOW = dt.datetime(2026, 10, 2, 12).astimezone()
@@ -63,6 +63,7 @@ def application_usage_class():
                      monthly_cycle=monthly_cycle, build_report=build_report,
                      enrich_pricing_events=enrich_pricing_events,
                      analytics_partial_today=analytics_partial_today, codex_daily_rows=codex_daily_rows,
+                     local_model_usage=local_model_usage,
                      latest_official_usage=latest_official_usage, official_usage_for_date=official_usage_for_date,
                      retain_daily_usage=retain_daily_usage)
     exec(compile(ast.Module(body=functions + [panel], type_ignores=[]), str(source), 'exec'), namespace)
@@ -104,6 +105,28 @@ class AppUsageTests(unittest.TestCase):
         self.assertNotIn('18.000m', second)
         self.assertEqual(self.panel.codex_rows()[-1]['total'], 11_322_000)
         self.assertIn('本机今日 2.000m', self.panel.token_labels['deepseek'].text)
+
+    def test_model_breakdown_is_visible_without_changing_official_quota(self):
+        self.panel.tokens['codex_models'] = local_model_usage({'available': True, 'events': [
+            dict(timestamp=NOW.timestamp(), model=model, input=100, output=10, cached=40, total=110)
+            for model in ('gpt-6-astra', 'kimi-k3-1-pro-261024', 'deepseek-v4-1-flash-261017', None)
+        ]}, NOW)
+        self.panel.tokens['codex'] = self.panel.tokens['codex_models']['gpt']
+        primary, secondary = self.labels()
+        self.assertIn('11.322m', primary)
+        for name in ('本机 GPT 今日', 'Kimi', 'DeepSeek', '待归属'):
+            self.assertIn(name, secondary)
+
+    def test_worker_missing_counters_show_a_lower_bound_instead_of_complete_zero(self):
+        snapshot = {'available': True, 'events': [
+            dict(timestamp=NOW.timestamp(), model='deepseek-v4-1-flash-261017',
+                 input=900000, output=100000, cached=0, total=1000000)],
+            'worker_coverage': [{'timestamp': NOW.timestamp(), 'model': 'kimi-k3-1-pro-261024'}]}
+        self.panel.tokens['codex_models'] = local_model_usage(snapshot, NOW)
+        _, secondary = self.labels()
+        self.assertIn('Kimi ≥0.000m', secondary)
+        self.assertIn('未返回计数', secondary)
+        self.assertIn('DeepSeek 1.000m', secondary)
 
     def test_selected_official_day_stays_identical_across_refreshes(self):
         self.panel.result['codex']['daily_usage']['buckets'] = [
@@ -253,6 +276,25 @@ class AppUsageWorkerTests(unittest.TestCase):
         self.assertTrue(result['codex']['ok'])
         self.assertEqual(result['history'][-1]['codex'], result['codex'])
         self.assertEqual(len(snapshot['events']), 1)
+
+    def test_worker_excludes_kimi_deepseek_and_unknown_from_gpt_but_keeps_analytics(self):
+        records = self.records()
+        records[0]['payload']['model_provider'] = 'openai'
+        for model in ('kimi-k3-1-pro-261024', 'deepseek-v4-1-flash-261017', None):
+            extra = self.records(identity=str(model), turn=str(model))[1:]
+            extra[0]['payload']['model'] = model
+            records += extra
+        self.write(records)
+        result, snapshot = self.run_worker()
+        self.assertEqual(result['codex']['total'], 110)
+        self.assertEqual(result['history'][-1]['codex']['total'], 110)
+        self.assertEqual(sum(e['total'] for e in snapshot['events']), 440)
+        for family in ('gpt', 'kimi', 'deepseek', 'unknown'):
+            self.assertEqual(result['codex_models'][family]['total'], 110)
+        report = dict(self.panel.messages.queue)['analytics'][2]
+        self.assertEqual(report['total_tokens'], 440)
+        self.assertEqual(report['unpriced_tokens'], 330)
+        self.assertEqual(report['priced_tokens'], 110)
 
     def test_worker_uses_local_today_and_excludes_future_response_records(self):
         yesterday = NOW.replace(hour=0)-dt.timedelta(seconds=1)

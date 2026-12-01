@@ -41,7 +41,7 @@ def main():
 
     app.pystray.Icon = FakeTray
     app.read_json = lambda _: {}
-    app.DailyTokens = lambda: None
+    app.DailyTokens = lambda **_: None
     app.psutil.process_iter = lambda *_: []
     app.psutil.virtual_memory = lambda: SimpleNamespace(
         used=8 * 2**30, total=16 * 2**30, percent=50)
@@ -52,12 +52,13 @@ def main():
     app.UsagePanel.process_alerts = lambda *_: None
 
     panel = app.UsagePanel(SimpleNamespace(smoke=False, hidden=False))
-    modes = ['综合智能', '软件工程', '视觉空间']
+    modes = app.RADAR_MODES
     tables = {mode: {name: [100 * (index + 1) + col for col in range(6)]
                      for name in app.DEFAULT_SCORES}
               for index, mode in enumerate(modes)}
     panel.result = {'radar': {'ok': True, 'tables': tables,
-                              'note': 'Synthetic menu regression data'}}
+                              'note': 'Synthetic menu regression data'},
+                    'radar_formal': {'ok': True, 'tables': tables}}
     panel.draw()
     root = panel.root
     root.title('UsagePanel native menu regression (synthetic data)')
@@ -105,7 +106,7 @@ def main():
         def choose_native_item():
             # Target only this process's test window; never send global keys.
             time.sleep(.03)
-            for key in [0x28] * (completed % 3 + 1) + [0x0D]:
+            for key in [0x28] * (completed % len(modes) + 1) + [0x0D]:
                 user32.PostMessageW(owner, 0x100, key, 0)  # WM_KEYDOWN
                 user32.PostMessageW(owner, 0x101, key, 0)  # WM_KEYUP
                 time.sleep(.005)
@@ -126,7 +127,9 @@ def main():
         expected = panel.radar_mode.get()
         for key, label in labels.items():
             name, column = key
-            assert str(label.cget('text')) == str(tables[expected][name][column]), 'Score label did not update'
+            value = tables[expected][name][column]
+            expected_text = f'{value:.2f}' if expected == app.FORMAL_MODE else str(value)
+            assert str(label.cget('text')) == expected_text, 'Score label did not update'
         # Refreshing account data must retain the native menu and score labels.
         panel.draw()
         assert panel.radar_selector is selector and selector.winfo_exists()

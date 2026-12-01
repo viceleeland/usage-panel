@@ -3,6 +3,44 @@ import datetime as dt
 import math
 
 
+def model_family(model):
+    """Classify the recorded model, never the client or session provider.
+
+    An OpenAI-compatible provider can serve Kimi/DeepSeek as well as GPT.
+    Missing and unfamiliar IDs must not silently become GPT usage.
+    """
+    if not isinstance(model, str) or not model.strip():
+        return 'unknown'
+    name = model.strip().casefold().rsplit('/', 1)[-1]
+    for prefix, family in (('gpt-', 'gpt'), ('kimi-', 'kimi'), ('deepseek-', 'deepseek')):
+        if name.startswith(prefix):
+            return family
+    return 'other'
+
+
+def local_model_usage(snapshot, now):
+    """Today's deduplicated Codex records, split by actual model family."""
+    partial = analytics_partial_today(snapshot, now)
+    groups = {family: {'input': 0, 'cached': 0, 'output': 0, 'total': 0,
+                      'available': bool(snapshot.get('available')), 'partial': partial,
+                      'ok': bool(snapshot.get('available')) and not partial}
+              for family in ('gpt', 'kimi', 'deepseek', 'other', 'unknown')}
+    for event in snapshot.get('events') or []:
+        if dt.datetime.fromtimestamp(event['timestamp'], now.tzinfo).date() != now.date():
+            continue
+        row = groups[model_family(event.get('model'))]
+        for field in ('input', 'output', 'total'):
+            row[field] += event[field]
+        cached = event.get('cached')
+        row['cached'] = None if row['cached'] is None or cached is None else row['cached'] + cached
+    for issue in snapshot.get('worker_coverage') or []:
+        if dt.datetime.fromtimestamp(issue['timestamp'], now.tzinfo).date() == now.date():
+            row = groups[model_family(issue.get('model'))]
+            row['unmeasured_tasks'] = row.get('unmeasured_tasks', 0)+1
+            row.update(partial=True, ok=False)
+    return groups
+
+
 def analytics_partial_today(snapshot, now):
     """Scope timestamped read issues to today; unknown-time issues stay global."""
     issues = snapshot.get('issues')

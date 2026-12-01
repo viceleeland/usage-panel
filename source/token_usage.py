@@ -12,11 +12,12 @@ def number(value):
 
 
 class DailyTokens:
-    def __init__(self, codex_home=None, claude_home=None):
+    def __init__(self, codex_home=None, claude_home=None, *, include_codex=True):
         self.codex = Path(codex_home or os.environ.get('CODEX_HOME', Path.home()/'.codex'))
         self.claude = Path(claude_home or os.environ.get('CLAUDE_CONFIG_DIR', Path.home()/'.claude'))
         self.files = {}
         self.day = None
+        self.include_codex = include_codex
 
     def _record(self, state, record, now, kind):
         stamp = record.get('timestamp')
@@ -92,6 +93,8 @@ class DailyTokens:
                   'history': list(history.values())}
         for kind, roots in [('codex', [self.codex/'sessions', self.codex/'archived_sessions']),
                             ('deepseek', [self.claude/'projects'])]:
+            if kind == 'codex' and not self.include_codex:
+                continue
             available = any(p.is_dir() for p in roots)
             seen, events, failures = set(), {}, 0
             for root in roots:

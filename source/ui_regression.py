@@ -125,6 +125,9 @@ def shutdown_with_pending_workers():
         return {}
 
     class FakeTokens:
+        def __init__(self, *, include_codex):
+            assert not include_codex
+
         def read(self):
             tokens_started.set()
             release.wait(15)

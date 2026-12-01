@@ -14,12 +14,14 @@ import webbrowser
 import psutil
 import pystray
 from PIL import Image, ImageDraw, ImageGrab, ImageTk
-from providers import RADAR_MODELS, collect, read_json
+from providers import RADAR_MODELS, collect, read_json, retain_formal_scores
+from radar_formal import FORMAL_MODE, RADAR_LEVELS
 from token_usage import DailyTokens
 from alerts import check_alerts
 from yurui_usage import retain_periods
 from usage_view import (analytics_partial_today, codex_daily_rows, latest_official_usage,
-                        official_range_rows, official_usage_for_date, retain_daily_usage)
+                        official_range_rows, official_usage_for_date, retain_daily_usage,
+                        local_model_usage)
 from usage_analytics import UsageAnalytics
 from usage_costs import monthly_cycle, build_report, enrich_pricing_events
 from usage_reconciliation import build_reconciliation
@@ -34,8 +36,10 @@ LINE = '#D5DFD2'
 GREEN = '#238C52'
 FONT = 'Microsoft YaHei UI'
 MONO = 'Consolas'
-LEVELS = ['ultra', 'max', 'xhigh', 'high', 'medium', 'low']
-DEFAULT_SCORES = {name: ['']*6 for name in RADAR_MODELS.values()}
+LEVELS = RADAR_LEVELS
+RADAR_MODES = ('综合智能', '软件工程', '视觉空间', FORMAL_MODE)
+SCORE_PAGE_SIZE = 6
+DEFAULT_SCORES = {name: ['']*len(LEVELS) for name in RADAR_MODELS.values()}
 
 def token_text(value):
     if value is None:
@@ -119,7 +123,7 @@ class UsagePanel:
         self.busy = False
         self.closed = False
         self.layout_after = None
-        self.token_reader = DailyTokens()
+        self.token_reader = DailyTokens(include_codex=False)
         self.analytics_reader = UsageAnalytics()
         self.analytics_snapshot = {}
         self.analytics_report = {}
@@ -141,20 +145,31 @@ class UsagePanel:
                     data['daily_usage']['ok'] = False
         self.settings = read_json(DATA/'settings.json')
         self.scores = self.settings.get('scores', DEFAULT_SCORES.copy())
-        self.radar_mode = tk.StringVar(value=self.settings.get('radar_mode','综合智能'))
+        stored_mode = self.settings.get('radar_mode')
+        if stored_mode not in RADAR_MODES or (stored_mode == '综合智能' and not self.settings.get('radar_mode_selected')):
+            stored_mode = FORMAL_MODE
+        self.radar_mode = tk.StringVar(value=stored_mode)
         self.topmost = tk.BooleanVar(value=self.settings.get('topmost', False))
         self.alerts_enabled = tk.BooleanVar(value=self.settings.get('alerts_enabled', True))
         self.alert_state = read_json(DATA/'alert-state.json')
         self.alert_status = '额度每 5 分钟检查一次'
         self.trend_window = None
         self.root.attributes('-topmost', self.topmost.get())
-        self.container = tk.Frame(self.root, bg=BG, padx=22, pady=14)
-        self.container.pack(fill='both', expand=True)
+        viewport = tk.Frame(self.root, bg=BG)
+        viewport.pack(fill='both', expand=True)
+        self.scroll_canvas = tk.Canvas(viewport, bg=BG, highlightthickness=0, yscrollincrement=24)
+        self.scroll_canvas.pack(side='left', fill='both', expand=True)
+        self.scrollbar = tk.Scrollbar(viewport, orient='vertical', command=self.scroll_canvas.yview)
+        self.scroll_canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.container = tk.Frame(self.scroll_canvas, bg=BG, padx=22, pady=14)
+        self.scroll_canvas.create_window(0, 0, window=self.container, anchor='nw')
+        self.container.bind('<Configure>', self.schedule_layout)
+        self.root.bind('<MouseWheel>', self.scroll_content)
         self.body = tk.Frame(self.container, bg=BG)
         self.body.pack(fill='both', expand=True)
         self.score_section = tk.Frame(self.container, bg=BG)
         self.score_section.pack(fill='x')
-        self.footer = tk.Frame(self.container, bg=BG)
+        self.footer = tk.Frame(self.root, bg=BG, padx=22, pady=6)
         self.footer.pack(fill='x')
         messages = self.messages
         self.tray = pystray.Icon('UsagePanel', tray_image(), 'AI 用量 · 正在读取', pystray.Menu(
@@ -318,62 +333,115 @@ class UsagePanel:
                                       state='disabled' if self.busy else 'normal')
         self.update_refresh_status()
         self.tray.title=('AI 用量 · '+' | '.join(tooltip))[:127] if tooltip else 'AI 用量 · 尚未接入'
-        if self.layout_after is None:
+        self.schedule_layout()
+
+    def schedule_layout(self, _event=None):
+        if self.layout_after is None and not self.closed:
             self.layout_after = self.root.after_idle(self.keep_on_screen)
+
+    def scroll_content(self, event):
+        if self.scrollbar.winfo_ismapped() and event.delta:
+            self.scroll_canvas.yview_scroll(-int(event.delta / 120), 'units')
 
     def keep_on_screen(self):
         self.layout_after = None
         if self.closed:
             return
-        if self.root.winfo_y()+self.root.winfo_reqheight()>self.root.winfo_screenheight()-55:
-            self.root.geometry(f'+{max(0,self.root.winfo_x())}+{max(0,self.root.winfo_screenheight()-self.root.winfo_reqheight()-65)}')
+        width = self.container.winfo_reqwidth()
+        content_height = self.container.winfo_reqheight()
+        screen_height = self.root.winfo_screenheight()
+        height = min(content_height, max(160, screen_height - self.footer.winfo_reqheight() - 100))
+        self.scroll_canvas.configure(width=width, height=height,
+                                     scrollregion=(0, 0, width, content_height))
+        if height < content_height:
+            self.scrollbar.pack(side='right', fill='y')
+        else:
+            self.scrollbar.pack_forget()
+            self.scroll_canvas.yview_moveto(0)
+        window_height = height + self.footer.winfo_reqheight()
+        if self.root.winfo_y() + window_height > screen_height - 65:
+            self.root.geometry(f'+{max(0,self.root.winfo_x())}+{max(0,screen_height-window_height-65)}')
 
     def build_scores(self):
         # Keep the native menu alive while Windows finishes dispatching a choice.
         # Account refreshes also leave these widgets in place.
         iqhead=tk.Frame(self.score_section,bg=BG)
         iqhead.pack(fill='x')
-        self.label(iqhead,'IQ / 模型评分',10,bold=True,mono=True).pack(side='left')
-        mode=self.radar_selector=tk.OptionMenu(iqhead,self.radar_mode,'综合智能','软件工程','视觉空间',command=lambda _:self.change_mode())
+        self.label(iqhead,'模型评分 / RADAR',10,bold=True,mono=True).pack(side='left')
+        mode=self.radar_selector=tk.OptionMenu(iqhead,self.radar_mode,*RADAR_MODES,command=lambda _:self.change_mode())
         mode.configure(bg=BG,fg=MUTED,highlightthickness=0,relief='flat',font=(FONT,9))
         mode.pack(side='right')
-        table=tk.Frame(self.score_section,bg=BG)
+        table=self.score_table=tk.Frame(self.score_section,bg=BG)
         table.pack(fill='x',pady=(4,0))
         for col, text in enumerate(['模型']+LEVELS):
-            self.label(table,text,9,MUTED,mono=True,width=15 if col==0 else 7,anchor='w' if col==0 else 'center').grid(row=0,column=col,pady=2)
+            self.label(table,text,9,MUTED,mono=True,width=16 if col==0 else 7,anchor='w' if col==0 else 'center').grid(row=0,column=col,pady=2)
         self.score_labels = {}
-        for row,name in enumerate(DEFAULT_SCORES,1):
-            self.label(table,name,10,FG,bold='Astra' in name,mono=True,anchor='w').grid(row=row,column=0,sticky='w',pady=2)
-            for col in range(6):
-                label = self.label(table,'—',10,MUTED,mono=True)
-                label.grid(row=row,column=col+1)
-                self.score_labels[name, col] = label
+        self.score_model_labels = {}
+        self.score_visible = []
+        self.score_page = 0
+        self.score_mode = None
+        self.score_pager = tk.Frame(self.score_section, bg=BG)
+        self.button(self.score_pager, '‹ 上页', lambda: self.move_score_page(-1)).pack(side='left')
+        self.score_page_label = self.label(self.score_pager, '', 8, MUTED)
+        self.score_page_label.pack(side='left', padx=6)
+        self.button(self.score_pager, '下页 ›', lambda: self.move_score_page(1)).pack(side='left')
         self.radar_note=self.label(self.score_section,'',8,MUTED)
         self.radar_note.pack(anchor='w',pady=(5,0))
-        self.label(self.score_section,'社区基准分，非人的智商；— 表示该档位暂无数据',8,MUTED).pack(anchor='w')
         self.radar_stamp=self.label(self.score_section,'',8,MUTED)
+
+    def move_score_page(self, step):
+        self.score_page = (self.score_page + step) % self.score_pages
+        self.update_scores()
 
     def update_scores(self):
         if not hasattr(self, 'score_labels'):
             self.build_scores()
-        radar=self.result.get('radar',{})
-        self.scores=radar.get('tables',{}).get(self.radar_mode.get(),{name:['']*6 for name in DEFAULT_SCORES})
-        for name in DEFAULT_SCORES:
-            values = self.scores.get(name, [])
-            for col in range(6):
+        mode = self.radar_mode.get()
+        formal = mode == FORMAL_MODE
+        radar = self.result.get('radar_formal' if formal else 'radar', {})
+        self.scores = radar.get('tables', {}).get(mode, {} if formal else DEFAULT_SCORES)
+        if mode != self.score_mode:
+            self.score_page = 0
+            self.score_mode = mode
+        self.score_pages = max(1, (len(self.scores) + SCORE_PAGE_SIZE - 1) // SCORE_PAGE_SIZE)
+        self.score_page = min(self.score_page, self.score_pages - 1)
+        for widget in self.score_visible:
+            widget.grid_remove()
+        self.score_visible = []
+        offset = self.score_page * SCORE_PAGE_SIZE
+        for row, (name, values) in enumerate(list(self.scores.items())[offset:offset + SCORE_PAGE_SIZE], 1):
+            if name not in self.score_model_labels:
+                self.score_model_labels[name] = self.label(self.score_table, name, 10, FG,
+                    bold='Astra' in name, mono=True, anchor='w')
+            label = self.score_model_labels[name]
+            label.grid(row=row, column=0, sticky='w', pady=2)
+            self.score_visible.append(label)
+            for col in range(len(LEVELS)):
+                key = name, col
+                if key not in self.score_labels:
+                    self.score_labels[key] = self.label(self.score_table, '—', 10, MUTED, mono=True)
                 value = values[col] if col<len(values) else ''
-                self.score_labels[name, col].configure(text=str(value) if value!='' else '—',
-                                                      fg=FG if value!='' else MUTED)
+                label = self.score_labels[key]
+                label.configure(text=(f'{value:.2f}' if formal else str(value)) if value != '' else '—',
+                                fg=FG if value != '' else MUTED)
+                label.grid(row=row, column=col + 1)
+                self.score_visible.append(label)
+        if self.score_pages > 1:
+            self.score_page_label.configure(text=f'{self.score_page + 1} / {self.score_pages}')
+            self.score_pager.pack(anchor='e', before=self.radar_note)
+        else:
+            self.score_pager.pack_forget()
         self.radar_note.configure(text=radar.get('note','正在读取 Codex Radar…'))
-        stamp=radar.get('software_updated') if self.radar_mode.get()!='视觉空间' else radar.get('visual_updated')
+        stamp = radar.get('formal_updated' if formal else 'visual_updated' if mode == '视觉空间' else 'software_updated')
         if stamp:
             try: stamp=dt.datetime.fromisoformat(stamp.replace('Z','+00:00')).astimezone().strftime('%m/%d %H:%M')
             except ValueError: stamp='未提供'
-            if self.radar_mode.get()=='综合智能' and radar.get('visual_updated'):
+            if mode=='综合智能' and radar.get('visual_updated'):
                 try: visual_stamp=dt.datetime.fromisoformat(radar['visual_updated'].replace('Z','+00:00')).astimezone().strftime('%m/%d %H:%M')
                 except ValueError: visual_stamp='未提供'
                 stamp=f'软工 {stamp} · 视觉 {visual_stamp}'
-            self.radar_stamp.configure(text=('旧数据 · ' if not radar.get('ok') else '')+'源更新 '+stamp)
+            source_text = '测试完成 ' if formal else '源更新 '
+            self.radar_stamp.configure(text=('上次取得 · ' if not radar.get('ok') else '')+source_text+stamp)
             self.radar_stamp.pack(anchor='w')
         else:
             self.radar_stamp.pack_forget()
@@ -419,6 +487,8 @@ class UsagePanel:
                         if key == 'codex':
                             new['daily_usage'] = retain_daily_usage(old.get('daily_usage'),
                                 new.get('daily_usage'))
+                        if key == 'radar_formal':
+                            value[key] = retain_formal_scores(old, new)
                         field={'codex':'cards','deepseek':'balances','radar':'tables'}.get(key)
                         if not new.get('ok') and field and old.get(field):
                             new={**old,**new,field:old[field]}
@@ -496,7 +566,7 @@ class UsagePanel:
         self.token_labels[kind].pack(side='left')
         self.button(row, '明细', self.usage_details).pack(side='right')
         if kind == 'codex':
-            self.local_token_labels[kind] = self.label(self.body, '', 8, MUTED)
+            self.local_token_labels[kind] = self.label(self.body, '', 8, MUTED, justify='left', wraplength=435)
             self.local_token_labels[kind].pack(anchor='w')
         self.update_token_labels()
 
@@ -515,6 +585,18 @@ class UsagePanel:
             if kind == 'codex':
                 local_label = getattr(self, 'local_token_labels', {}).get(kind)
                 if local_label is not None:
+                    local_date = dt.datetime.now().strftime('%m/%d')
+                    text = text.replace('本机今日', f'本机 GPT 今日 {local_date}')
+                    groups = self.tokens.get('codex_models') or {}
+                    if fresh and groups:
+                        parts = [f'{title} '+('≥' if groups[family].get('unmeasured_tasks') else '')+
+                                 token_text(groups[family]['total'])+
+                                 ('（部分任务未返回计数）' if groups[family].get('unmeasured_tasks') else '')
+                                 for family, title in [('kimi', 'Kimi'), ('deepseek', 'DeepSeek')]]
+                        parts += [f'{title} {token_text(groups[family]["total"])}'
+                                  for family, title in [('other', '其他'), ('unknown', '待归属')]
+                                  if groups[family]['total']]
+                        text += '\nCodex 接入 · ' + ' · '.join(parts)
                     local_label.configure(text=text + ' · 仅本机')
                 daily = self.result.get('codex', {}).get('daily_usage') or {}
                 selected_date = getattr(self, 'selected_official_date', None)
@@ -577,18 +659,16 @@ class UsagePanel:
                 snapshot = enrich_pricing_events(analytics_reader.read(now=now, since=min(since, week) if since else week))
                 report = build_report(snapshot, anchor, now)
                 if snapshot.get('available'):
-                    today = [e for e in snapshot['events'] if dt.datetime.fromtimestamp(e['timestamp']).date() == now.date()]
-                    inputs = sum(e['input'] for e in today)
-                    cached = None if any(e.get('cached') is None for e in today) else sum(e['cached'] for e in today)
                     # Keep the system's timezone rules at midnight, including
                     # DST changes; astimezone() alone freezes today's offset.
-                    partial = analytics_partial_today(snapshot, local_now)
-                    daily = {'input': inputs, 'cached': cached,
-                        'output': sum(e['output'] for e in today), 'total': sum(e['total'] for e in today),
-                        'available': True, 'partial': partial, 'ok': not partial}
+                    groups = local_model_usage(snapshot, local_now)
+                    result['codex_models'] = groups
+                    daily = groups['gpt']
                     result['codex'] = daily
                     if result.get('history'):
                         result['history'][-1]['codex'] = dict(daily)
+                else:
+                    result['codex'] = {'available': False, 'partial': bool(snapshot.get('partial')), 'ok': False}
             except Exception:
                 snapshot = {'available': False, 'partial': True, 'events': [], 'sessions': {}, 'updated': time.time()}
                 report = {}
@@ -633,18 +713,27 @@ class UsagePanel:
         dialog = tk.Toplevel(self.root)
         dialog.title('官方日用量与本机明细')
         dialog.configure(bg=BG, padx=20, pady=16)
-        dates = [row['date'] for row in official_range_rows(self.result.get('codex', {}).get('daily_usage'))]
         selection = tk.StringVar(master=dialog, value=getattr(self, 'selected_official_date', None) or '最新官方日')
         choose = tk.Frame(dialog, bg=BG)
         choose.pack(fill='x', pady=(0, 8))
         self.label(choose, '官方日期', 10).pack(side='left')
-        tk.OptionMenu(choose, selection, '最新官方日', *reversed(dates),
-                      command=lambda value: self.set_official_date(None if value == '最新官方日' else value)).pack(side='left')
+        date_menu = tk.OptionMenu(choose, selection, '最新官方日')
+        date_menu.pack(side='left')
+        last_dates = None
         content = tk.StringVar(master=dialog)
         self.label(dialog, '', 10, justify='left', textvariable=content).pack(anchor='w')
         def update():
+            nonlocal last_dates
             account = self.result.get('codex', {})
             daily = account.get('daily_usage') or {}
+            dates = tuple(row['date'] for row in reversed(official_range_rows(daily)))
+            if dates != last_dates:
+                menu = date_menu['menu']
+                menu.delete(0, 'end')
+                menu.add_command(label='最新官方日', command=lambda: self.set_official_date())
+                for date in dates:
+                    menu.add_command(label=date, command=lambda date=date: self.set_official_date(date))
+                last_dates = dates
             selected_date = getattr(self, 'selected_official_date', None)
             selection.set(selected_date or '最新官方日')
             latest = official_usage_for_date(daily, selected_date)
@@ -659,28 +748,38 @@ class UsagePanel:
             if not any(row['date'] == dt.datetime.now().date().isoformat() and row['source'] == 'official'
                        for row in self.codex_rows()):
                 lines += ['今天官方尚未返回；趋势图以本机暂估单独标注。']
-            lines += ['', f'本机今日明细 · {dt.datetime.now():%Y-%m-%d} · 本地时区']
-            for key, title in [('codex', 'Codex'), ('deepseek', 'DeepSeek / Claude Code')]:
-                data = self.tokens.get(key, {})
-                lines.append(title)
+            lines += ['', f'本机今日明细 · {dt.datetime.now():%Y-%m-%d} · 单位 tokens']
+            groups = self.tokens.get('codex_models') or {}
+            rows = [('GPT / Codex', self.tokens.get('codex', {}))]
+            rows += [(title+' / Codex', groups.get(family, {})) for family, title in
+                     [('kimi', 'Kimi'), ('deepseek', 'DeepSeek'), ('other', '其他模型'), ('unknown', '待归属用量')]
+                     if family in ('kimi', 'deepseek') or groups.get(family, {}).get('total')]
+            rows += [('DeepSeek / Claude Code', self.tokens.get('deepseek', {}))]
+            def count_text(value):
+                return '—' if value is None else f'{value:,}'
+            for title, data in rows:
                 if data.get('available') and self.tokens.get('date') == dt.datetime.now().date().isoformat():
-                    lines += [f'输入 {token_text(data["input"])}  ·  输出 {token_text(data["output"])}',
-                              f'其中缓存命中 {token_text(data["cached"])}（{cache_hit_text(data)}） · 合计 {token_text(data["total"])}',
-                              '部分记录读取失败，当前为不完整统计。' if data.get('partial') else '']
+                    total = count_text(data.get('total'))
+                    cached = data.get('cached')
+                    uncached = data['input'] - cached if cached is not None else None
+                    bound = '≥ ' if data.get('partial') else ''
+                    lines += [f'{title} · 总计 {bound}{total}',
+                              f'  未缓存输入 {count_text(uncached)} · 缓存输入 {count_text(cached)} · 输出 {count_text(data.get("output"))}']
+                    missing = data.get('unmeasured_tasks', 0)
+                    if missing:
+                        lines.append(f'  {missing} 个临时任务缺少计数')
+                    elif data.get('partial'):
+                        lines.append('  当前仅统计已读取的记录')
                 else:
-                    lines += ['尚无可用统计。', '']
+                    lines.append(f'{title} · 尚无可用统计')
+            lines.append('总计已包含缓存输入。≥ 表示目前读到的最低用量。')
             credits = account.get('reset_credits') or {}
             count = credits.get('count')
             lines += [f'重置卡 · {count} 张可用' if count is not None else '重置卡 · 未提供']
             if not account.get('ok'):
                 lines += ['账户数据尚未更新，以下可能为旧数据。']
             lines += [f'到期 {dt.datetime.fromtimestamp(stamp):%Y-%m-%d %H:%M}' for stamp in credits.get('expires', [])]
-            lines += ['', 'm = 百万 token；卡片仅展示，到期明细可能不完整。',
-                      '官方日统计每 5 分钟读取；读取时间不是官方统计截至时间，数据可能延迟。',
-                      '主面板优先显示官方已报日期与总量；本机明细每 10 秒更新。',
-                      '本机计数仅含本机保留日志，不等同于官方总量，不与官方相加。',
-                      '本机缓存命中率 = 缓存命中 ÷ 输入（输入已含缓存）。',
-                      '无输入或记录不完整显示 —；token 数量不等同于账单费用。']
+            lines += ['', 'm = 百万 tokens。官方日统计可能延迟，本机用量按已保留记录计算。']
             if self.tokens.get('updated'):
                 lines += [f'本机记录读取于 {dt.datetime.fromtimestamp(self.tokens["updated"]):%H:%M:%S}']
             content.set('\n'.join(lines))
@@ -808,6 +907,7 @@ class UsagePanel:
         except OSError: pass
 
     def change_mode(self):
+        self.settings['radar_mode_selected'] = True
         try: self.save_settings()
         except OSError: pass
         self.update_scores()
@@ -828,7 +928,7 @@ class UsagePanel:
               '官方每 5 分钟读取，本机 token 与缓存命中率每 10 秒更新。\n\n'
               '数据说明\n进度条显示剩余比例；未返回的窗口不显示。\n'
               '读取失败时保留旧值并标注，过期值不当作新额度。\n'
-              'IQ 来自 Codex Radar，支持综合、软件工程、视觉空间。\n'
+              '模型评分来自 Codex Radar。四题总分满分 150，另有综合、软件工程和视觉空间。\n'
               '沿用网站样本门槛、加权和整数显示，并非人的智商。\n'
               '6.1 Sol / 6 Sol / 6 Luna 达标时可仅用软工分，\n'
               '视觉未达标不计零；其他模型须有两项成绩。\n\n'
@@ -889,6 +989,8 @@ class UsagePanel:
         self.show()
         self.root.update()
         if self.args.screenshot:
+            self.scroll_canvas.yview_moveto(1)
+            self.root.update_idletasks()
             box=(self.root.winfo_rootx(),self.root.winfo_rooty(),self.root.winfo_rootx()+self.root.winfo_width(),self.root.winfo_rooty()+self.root.winfo_height())
             ImageGrab.grab(bbox=box).save(self.args.screenshot)
         if self.args.report:
@@ -910,6 +1012,8 @@ class UsagePanel:
             self.draw()
             switched_ok=self.scores==self.result.get('radar',{}).get('tables',{}).get('软件工程')
             self.radar_mode.set(previous)
+            formal = self.result.get('radar_formal', {})
+            formal_scores = formal.get('tables', {}).get(FORMAL_MODE, {})
             pathlib.Path(self.args.report).write_text(json.dumps({'completed':success,'codex_ok':self.result.get('codex',{}).get('ok'),
                 'deepseek_ok':self.result.get('deepseek',{}).get('ok'),'radar_ok':self.result.get('radar',{}).get('ok'),'tray_visible':self.tray.visible,
                 'hide_show_ok':hidden_ok and shown_ok,'score_switch_ok':switched_ok,
@@ -923,6 +1027,15 @@ class UsagePanel:
                 'official_daily_ok': (self.result.get('codex', {}).get('daily_usage') or {}).get('ok'),
                 'official_history_days': sum(v['source'] == 'official' for v in self.codex_rows()),
                 'local_estimate_days': sum(v['source'] == 'local' for v in self.codex_rows()),
+                'local_model_tokens': {key: value.get('total') for key, value in self.tokens.get('codex_models', {}).items()},
+                'local_model_missing_tasks': {key: value.get('unmeasured_tasks', 0) for key, value in self.tokens.get('codex_models', {}).items()},
+                'worker_usage_loaded': any(e.get('model_source') == 'worker_report' for e in self.analytics_snapshot.get('events', [])),
+                'formal_scores_ok': formal.get('ok'),
+                'formal_round': formal.get('formal_round'),
+                'formal_updated': formal.get('formal_updated'),
+                'formal_scores': formal_scores,
+                'footer_visible': self.footer.winfo_rooty() + self.footer.winfo_height() <= self.root.winfo_screenheight(),
+                'local_model_split_visible': 'Kimi' in self.local_token_labels.get('codex').cget('text') if self.local_token_labels.get('codex') else False,
                 'cache_rate_visible': all('缓存命中' in label.cget('text') for label in self.token_labels.values()),
                 'width':self.root.winfo_width(),'height':self.root.winfo_height()},indent=2),encoding='utf-8')
         self.quit()
